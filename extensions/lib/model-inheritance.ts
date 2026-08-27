@@ -1,5 +1,5 @@
-// ABOUTME: Resolves subagent models without silently changing the parent session's provider.
-// ABOUTME: Explicit agent routing wins; otherwise execution inherits the model that launched Pi.
+// ABOUTME: Resolves chain models without allowing a subprocess to switch providers.
+// ABOUTME: Agent chains are locked to the active OpenAI Codex model.
 
 export interface ProviderModelRef {
 	provider?: unknown;
@@ -13,15 +13,27 @@ export function providerModelString(model: ProviderModelRef | null | undefined):
 	return `${model.provider}/${model.id}`;
 }
 
+const OPENAI_CODEX_PREFIX = "openai-codex/";
+
 /**
- * Resolve a chain worker model without introducing an implicit provider change.
- * Explicit project/user/frontmatter routing wins, followed by the launching
- * session model and finally the legacy fallback for runtimes with no model.
+ * Resolve a chain worker model while enforcing the package's provider lock.
+ * The current runtime model wins; the session-start model is only a fallback
+ * for Pi contexts that omit model metadata. Any non-Codex model is refused.
  */
-export function resolveInheritedModel(
-	explicitModel: string | null | undefined,
+export function resolveOpenAICodexModel(
+	activeModel: string | null | undefined,
 	launchModel: string | null | undefined,
-	fallbackModel: string,
 ): string {
-	return explicitModel || launchModel || fallbackModel;
+	for (const model of [activeModel, launchModel]) {
+		if (model?.startsWith(OPENAI_CODEX_PREFIX) && model.length > OPENAI_CODEX_PREFIX.length) {
+			return model;
+		}
+	}
+
+	const detected = activeModel || launchModel;
+	throw new Error(
+		detected
+			? `Agent chains require OpenAI Codex; refusing model "${detected}".`
+			: "Agent chains require an active OpenAI Codex model.",
+	);
 }

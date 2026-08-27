@@ -35,9 +35,7 @@ import { fileURLToPath } from "url";
 import { applyExtensionDefaults } from "./lib/themeMap.ts";
 import { outputLine } from "./lib/output-box.ts";
 import { statusButton } from "./lib/pipeline-render.ts";
-import { DEFAULT_SUBAGENT_MODEL } from "./lib/defaults.ts";
-import { loadExplicitAgentModelsConfig, resolveAgentModelString, type AgentModelsConfig } from "./lib/agent-defs.ts";
-import { providerModelString, resolveInheritedModel } from "./lib/model-inheritance.ts";
+import { providerModelString, resolveOpenAICodexModel } from "./lib/model-inheritance.ts";
 import { parseChainYaml, type ChainStep, type ChainDef } from "./lib/parse-chain-yaml.ts";
 
 // ── Types ────────────────────────────────────────
@@ -46,7 +44,6 @@ interface AgentDef {
 	name: string;
 	description: string;
 	tools: string;
-	model: string; // full provider/model ID, empty = use default
 	systemPrompt: string;
 }
 
@@ -66,7 +63,7 @@ function displayName(name: string): string {
 
 // ── Frontmatter Parser ───────────────────────────
 
-function parseAgentFile(filePath: string, modelsConfig?: AgentModelsConfig): AgentDef | null {
+function parseAgentFile(filePath: string): AgentDef | null {
 	try {
 		const raw = readFileSync(filePath, "utf-8");
 		const match = raw.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
@@ -82,24 +79,10 @@ function parseAgentFile(filePath: string, modelsConfig?: AgentModelsConfig): Age
 
 		if (!frontmatter.name) return null;
 
-		// Model resolution: models.json > frontmatter fallback > empty
-		let model = "";
-		if (modelsConfig) {
-			const key = frontmatter.name.toLowerCase();
-			const entry = modelsConfig.agents[key] || modelsConfig.default;
-			if (entry?.model) {
-				model = resolveAgentModelString(frontmatter.name, modelsConfig);
-			}
-		}
-		if (!model && frontmatter.model) {
-			model = frontmatter.model;
-		}
-
 		return {
 			name: frontmatter.name,
 			description: frontmatter.description || "",
 			tools: frontmatter.tools || "read,grep,find,ls",
-			model,
 			systemPrompt: match[2].trim(),
 		};
 	} catch {
@@ -107,7 +90,7 @@ function parseAgentFile(filePath: string, modelsConfig?: AgentModelsConfig): Age
 	}
 }
 
-function scanAgentDirs(cwd: string, extProjectDir?: string, modelsConfig?: AgentModelsConfig): Map<string, AgentDef> {
+function scanAgentDirs(cwd: string, extProjectDir?: string): Map<string, AgentDef> {
 	const dirs = [
 		join(cwd, "agents"),
 		join(cwd, ".claude", "agents"),
@@ -126,7 +109,7 @@ function scanAgentDirs(cwd: string, extProjectDir?: string, modelsConfig?: Agent
 					if (file.isDirectory()) {
 						scan(fullPath);
 					} else if (file.name.endsWith(".md")) {
-						const def = parseAgentFile(fullPath, modelsConfig);
+						const def = parseAgentFile(fullPath);
 						if (def && !agents.has(def.name.toLowerCase())) {
 							agents.set(def.name.toLowerCase(), def);
 						}
@@ -168,10 +151,9 @@ export default function (pi: ExtensionAPI) {
 			mkdirSync(sessionDir, { recursive: true });
 		}
 
-		// Only project/user routing is explicit. Do not let this package's bundled
-		// cross-provider assignments silently override the launching Pi model.
-		const modelsConfig = loadExplicitAgentModelsConfig(cwd);
-		allAgents = scanAgentDirs(cwd, extProjectDir, modelsConfig);
+		// Chains deliberately ignore agent model routing. Every step is locked to
+		// the active OpenAI Codex model when its subprocess is launched.
+		allAgents = scanAgentDirs(cwd, extProjectDir);
 
 		agentSessions.clear();
 		for (const [key] of allAgents) {
@@ -294,13 +276,16 @@ export default function (pi: ExtensionAPI) {
 		stepIndex: number,
 		ctx: any,
 	): Promise<{ output: string; exitCode: number; elapsed: number }> {
-		// Explicit project/user/frontmatter routing wins. Otherwise preserve the
-		// provider/model that launched the parent Pi session.
-		const model = resolveInheritedModel(
-			agentDef.model,
-			launchModel || providerModelString(ctx.model),
-			DEFAULT_SUBAGENT_MODEL,
-		);
+		let model: string;
+		try {
+			model = resolveOpenAICodexModel(providerModelString(ctx.model), launchModel);
+		} catch (error) {
+			return Promise.resolve({
+				output: error instanceof Error ? error.message : String(error),
+				exitCode: 1,
+				elapsed: 0,
+			});
+		}
 
 		const agentKey = agentDef.name.toLowerCase().replace(/\s+/g, "-");
 		const agentSessionFile = join(sessionDir, `chain-${agentKey}.json`);

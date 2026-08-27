@@ -1,30 +1,36 @@
-// ABOUTME: Tests that chains inherit their launching model unless routing is explicit.
-// ABOUTME: Protects provider consent while retaining a fallback for missing runtime metadata.
+// ABOUTME: Tests that chains remain locked to the active OpenAI Codex provider.
+// ABOUTME: Prevents agent config and fallback behavior from selecting another provider.
 
 import { describe, expect, it } from "vitest";
-import { providerModelString, resolveInheritedModel } from "../lib/model-inheritance.ts";
+import { providerModelString, resolveOpenAICodexModel } from "../lib/model-inheritance.ts";
 
-describe("chain model inheritance", () => {
+describe("chain model provider lock", () => {
 	it("formats the parent provider/model identifier", () => {
 		expect(providerModelString({ provider: "openai-codex", id: "gpt-5.4" }))
 			.toBe("openai-codex/gpt-5.4");
 	});
 
-	it("uses an explicit agent model before the launching model", () => {
-		expect(resolveInheritedModel(
-			"anthropic/claude-opus-4-6",
+	it("uses the active OpenAI Codex model", () => {
+		expect(resolveOpenAICodexModel(
 			"openai-codex/gpt-5.4",
-			"legacy/default",
-		)).toBe("anthropic/claude-opus-4-6");
+			"openai-codex/gpt-5.3-codex",
+		)).toBe("openai-codex/gpt-5.4");
 	});
 
-	it("inherits the model that launched Pi by default", () => {
-		expect(resolveInheritedModel("", "x-ai/grok-4.1-fast", "legacy/default"))
-			.toBe("x-ai/grok-4.1-fast");
+	it("uses the session-start Codex model when runtime metadata is absent", () => {
+		expect(resolveOpenAICodexModel("", "openai-codex/gpt-5.4"))
+			.toBe("openai-codex/gpt-5.4");
 	});
 
-	it("uses the legacy fallback when Pi exposes no parent model", () => {
-		expect(resolveInheritedModel(undefined, "", "anthropic/claude-haiku-4-5"))
-			.toBe("anthropic/claude-haiku-4-5");
+	it("refuses a non-Codex provider instead of falling back to it", () => {
+		expect(() => resolveOpenAICodexModel(
+			"anthropic/claude-opus-4-6",
+			"x-ai/grok-4.1-fast",
+		)).toThrow("Agent chains require OpenAI Codex");
+	});
+
+	it("refuses to run without an active Codex model", () => {
+		expect(() => resolveOpenAICodexModel(undefined, ""))
+			.toThrow("active OpenAI Codex model");
 	});
 });
