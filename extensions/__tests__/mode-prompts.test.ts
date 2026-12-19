@@ -26,8 +26,8 @@ describe("PLAN_PROMPT", () => {
 		expect(PLAN_PROMPT).toContain("commander_task");
 	});
 
-	it("contains '.context/todo.md'", () => {
-		expect(PLAN_PROMPT).toContain(".context/todo.md");
+	it("contains '.pde/<workspace>/plan.md'", () => {
+		expect(PLAN_PROMPT).toContain(".pde/<workspace>/plan.md");
 	});
 });
 
