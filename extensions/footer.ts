@@ -48,10 +48,10 @@ export function formatTokens(n: number): string {
 function thinkingIndicator(level: string | undefined, theme: any): string {
 	const label = level || "off";
 	const color = label === "off" ? "dim" : label === "high" || label === "xhigh" ? "warning" : "accent";
-	return theme.fg("dim", "thinking:") + theme.fg(color, label);
+	return theme.fg("dim", "thinking: ") + theme.fg(color, theme.bold(label));
 }
 
-/** Last two path components: "Github-Work/pi-vs-claude-code" */
+/** Last two path components: "projects/agent-pi" */
 function shortDir(cwd: string): string {
 	const child = basename(cwd);
 	const parent = basename(dirname(cwd));

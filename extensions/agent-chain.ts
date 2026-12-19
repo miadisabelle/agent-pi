@@ -35,9 +35,7 @@ import { fileURLToPath } from "url";
 import { applyExtensionDefaults } from "./lib/themeMap.ts";
 import { outputLine } from "./lib/output-box.ts";
 import { statusButton } from "./lib/pipeline-render.ts";
-import { DEFAULT_SUBAGENT_MODEL } from "./lib/defaults.ts";
-import { resolveToolkitWorkerModel } from "./lib/toolkit-cli.ts";
-import { loadAgentModelsConfig, resolveAgentModelString, type AgentModelsConfig } from "./lib/agent-defs.ts";
+import { providerModelString, resolveOpenAICodexModel } from "./lib/model-inheritance.ts";
 import { parseChainYaml, type ChainStep, type ChainDef } from "./lib/parse-chain-yaml.ts";
 
 // ── Types ────────────────────────────────────────
@@ -46,7 +44,6 @@ interface AgentDef {
 	name: string;
 	description: string;
 	tools: string;
-	model: string; // full provider/model ID, empty = use default
 	systemPrompt: string;
 }
 
@@ -66,7 +63,7 @@ function displayName(name: string): string {
 
 // ── Frontmatter Parser ───────────────────────────
 
-function parseAgentFile(filePath: string, modelsConfig?: AgentModelsConfig): AgentDef | null {
+function parseAgentFile(filePath: string): AgentDef | null {
 	try {
 		const raw = readFileSync(filePath, "utf-8");
 		const match = raw.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
@@ -82,24 +79,10 @@ function parseAgentFile(filePath: string, modelsConfig?: AgentModelsConfig): Age
 
 		if (!frontmatter.name) return null;
 
-		// Model resolution: models.json > frontmatter fallback > empty
-		let model = "";
-		if (modelsConfig) {
-			const key = frontmatter.name.toLowerCase();
-			const entry = modelsConfig.agents[key];
-			if (entry) {
-				model = resolveAgentModelString(frontmatter.name, modelsConfig);
-			}
-		}
-		if (!model && frontmatter.model) {
-			model = frontmatter.model;
-		}
-
 		return {
 			name: frontmatter.name,
 			description: frontmatter.description || "",
 			tools: frontmatter.tools || "read,grep,find,ls",
-			model,
 			systemPrompt: match[2].trim(),
 		};
 	} catch {
@@ -107,7 +90,7 @@ function parseAgentFile(filePath: string, modelsConfig?: AgentModelsConfig): Age
 	}
 }
 
-function scanAgentDirs(cwd: string, extProjectDir?: string, modelsConfig?: AgentModelsConfig): Map<string, AgentDef> {
+function scanAgentDirs(cwd: string, extProjectDir?: string): Map<string, AgentDef> {
 	const dirs = [
 		join(cwd, "agents"),
 		join(cwd, ".claude", "agents"),
@@ -126,7 +109,7 @@ function scanAgentDirs(cwd: string, extProjectDir?: string, modelsConfig?: Agent
 					if (file.isDirectory()) {
 						scan(fullPath);
 					} else if (file.name.endsWith(".md")) {
-						const def = parseAgentFile(fullPath, modelsConfig);
+						const def = parseAgentFile(fullPath);
 						if (def && !agents.has(def.name.toLowerCase())) {
 							agents.set(def.name.toLowerCase(), def);
 						}
@@ -148,6 +131,7 @@ export default function (pi: ExtensionAPI) {
 	let activeChain: ChainDef | null = null;
 	let widgetCtx: any;
 	let sessionDir = "";
+	let launchModel = "";
 	const agentSessions: Map<string, string | null> = new Map();
 
 	// Per-step state for the active chain
@@ -167,9 +151,9 @@ export default function (pi: ExtensionAPI) {
 			mkdirSync(sessionDir, { recursive: true });
 		}
 
-		// Load model config from .pi/agents/models.json, then scan agent .md files
-		const modelsConfig = loadAgentModelsConfig(cwd, extProjectDir);
-		allAgents = scanAgentDirs(cwd, extProjectDir, modelsConfig);
+		// Chains deliberately ignore agent model routing. Every step is locked to
+		// the active OpenAI Codex model when its subprocess is launched.
+		allAgents = scanAgentDirs(cwd, extProjectDir);
 
 		agentSessions.clear();
 		for (const [key] of allAgents) {
@@ -292,10 +276,16 @@ export default function (pi: ExtensionAPI) {
 		stepIndex: number,
 		ctx: any,
 	): Promise<{ output: string; exitCode: number; elapsed: number }> {
-		// Use agent's defined model or fall back to default subagent model.
-		// NOTE: We intentionally do NOT inherit the parent model. Each agent
-		// should use its explicitly defined model or the lightweight default.
-		const model = resolveToolkitWorkerModel(agentDef.name, agentDef.model || DEFAULT_SUBAGENT_MODEL);
+		let model: string;
+		try {
+			model = resolveOpenAICodexModel(providerModelString(ctx.model), launchModel);
+		} catch (error) {
+			return Promise.resolve({
+				output: error instanceof Error ? error.message : String(error),
+				exitCode: 1,
+				elapsed: 0,
+			});
+		}
 
 		const agentKey = agentDef.name.toLowerCase().replace(/\s+/g, "-");
 		const agentSessionFile = join(sessionDir, `chain-${agentKey}.json`);
@@ -836,6 +826,93 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	pi.registerCommand("code-review", {
+		description: "Multi-pass code review — parallel context gathering, split review, remediation, validation, test verification, and final report",
+		handler: async (args, ctx) => {
+			widgetCtx = ctx;
+			const inlineScope = (args || "").trim();
+
+			// Find code-review chain
+			const codeReviewChain = chains.find(c => c.name === "code-review");
+			if (!codeReviewChain) {
+				ctx.ui.notify("code-review chain not found in .pi/agents/agent-chain.yaml", "error");
+				return;
+			}
+
+			let task: string;
+
+			if (inlineScope) {
+				// User passed scope inline: /code-review src/auth/
+				task = `Review the code. Scope: ${inlineScope}`;
+			} else {
+				// Interactive scope picker
+				const scopeOptions = [
+					"Last commit (git diff HEAD~1)",
+					"Unstaged changes (git diff)",
+					"Staged changes (git diff --cached)",
+					"Last 3 commits (git diff HEAD~3)",
+					"Specific file or directory",
+					"Full codebase",
+				];
+
+				const choice = await ctx.ui.select("What do you want to review?", scopeOptions);
+				if (choice === undefined) return;
+
+				switch (choice) {
+					case scopeOptions[0]:
+						task = "Review the changes in the last commit. Use `git diff HEAD~1` to identify changed files.";
+						break;
+					case scopeOptions[1]:
+						task = "Review the current unstaged changes. Use `git diff` to identify changed files.";
+						break;
+					case scopeOptions[2]:
+						task = "Review the staged changes. Use `git diff --cached` to identify changed files.";
+						break;
+					case scopeOptions[3]:
+						task = "Review the changes in the last 3 commits. Use `git diff HEAD~3` to identify changed files.";
+						break;
+					case scopeOptions[4]: {
+						const path = await ctx.ui.input("Enter file or directory path:", "src/");
+						if (!path) return;
+						task = `Review the code at: ${path}`;
+						break;
+					}
+					case scopeOptions[5]:
+						task = "Review the full codebase. Scan all source files.";
+						break;
+					default:
+						task = "Review the current unstaged changes. Use `git diff` to identify changed files.";
+				}
+			}
+
+			ctx.ui.notify(`Starting code review...`, "info");
+
+			// Activate the code-review chain
+			activateChain(codeReviewChain);
+
+			// Run the chain
+			const result = await runChain(task, ctx);
+
+			// Hide chain widget
+			widgetCtx.ui.setWidget("agent-chain", undefined);
+
+			if (!result.success) {
+				ctx.ui.notify(`Code review failed: ${result.output.slice(0, 200)}`, "error");
+				return;
+			}
+
+			// Write report file
+			const reportPath = join(ctx.cwd, ".pi", "code-review-report.md");
+			const reportDir = dirname(reportPath);
+			if (!existsSync(reportDir)) {
+				mkdirSync(reportDir, { recursive: true });
+			}
+			writeFileSync(reportPath, result.output, "utf-8");
+
+			ctx.ui.notify(`Code review complete! Report saved to ${reportPath}`, "success");
+		},
+	});
+
 	// ── System Prompt Override ───────────────────
 
 	pi.on("before_agent_start", async (_event, _ctx) => {
@@ -1119,6 +1196,7 @@ ${agentCatalog}
 
 	pi.on("session_start", async (_event, _ctx) => {
 		applyExtensionDefaults(import.meta.url, _ctx);
+		launchModel = providerModelString(_ctx.model);
 		// Clear widget with both old and new ctx — one of them will be valid
 		if (widgetCtx) {
 			widgetCtx.ui.setWidget("agent-chain", undefined);
